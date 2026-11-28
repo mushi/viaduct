@@ -86,5 +86,36 @@ class CertRoleRefreshTest(unittest.TestCase):
             )
 
 
+def unit_file(name: str) -> str:
+    """The body of a systemd unit heredoc written by startup.sh."""
+    text = STARTUP.read_text()
+    m = re.search(r"cat > /etc/systemd/system/%s <<'EOF'\n(.*?)^EOF$" % re.escape(name),
+                  text, re.S | re.M)
+    if not m:
+        raise AssertionError(f"startup.sh does not write /etc/systemd/system/{name}")
+    return m.group(1)
+
+
+class CertRoleRotationTimerTest(unittest.TestCase):
+    """The role pins the AWS SPIRE CA, which rotates every 168h; a refresh that runs only
+    after an AWS rebuild leaves the role stale a week later and AWS workloads lose Vault."""
+
+    def test_service_refreshes_the_aws_trust_domain(self):
+        svc = unit_file("refresh-aws-certrole.service")
+        self.assertRegex(svc, r"(?m)^Type=oneshot$")
+        self.assertRegex(svc, r"(?m)^ExecStart=/usr/local/bin/refresh-aws-certrole\.sh viaduct\.aws$")
+
+    def test_timer_runs_well_inside_the_ca_ttl(self):
+        timer = unit_file("refresh-aws-certrole.timer")
+        self.assertRegex(timer, r"(?m)^OnCalendar=daily$",
+                         "the refresh must run far more often than the 168h CA rotation")
+        self.assertRegex(timer, r"(?m)^Persistent=true$",
+                         "a run missed while the node was down must catch up at boot")
+
+    def test_timer_is_enabled(self):
+        self.assertRegex(STARTUP.read_text(),
+                         r"(?m)^systemctl enable --now refresh-aws-certrole\.timer$")
+
+
 if __name__ == "__main__":
     unittest.main()

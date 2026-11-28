@@ -15,7 +15,8 @@
 # __GCP_CONTROL_PLANE_IP__ is substituted by startup.sh (real IP kept out of the repo).
 # The init container fetches GCP Vault's cert itself over the mesh (WireGuard authenticates
 # the peer), so there is no vault-ca ConfigMap to maintain. Depends on the
-# spiffe://viaduct.aws/vault-agent SPIRE entry (host-created at deploy).
+# spiffe://viaduct.aws/vault-agent SPIRE entry (host-created at deploy), whose selectors
+# are namespace + service account only, so any container in this pod receives the SVID.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -31,22 +32,18 @@ spec:
         runAsUser: 0
         seccompProfile: { type: RuntimeDefault }
       initContainers:
-      - name: fetch-svid
-        image: ${images.spire_agent}
-        command: ["/opt/spire/bin/spire-agent", "api", "fetch", "x509", "-socketPath", "/spiffe-workload-api/api.sock", "-write", "/svids"]
-        resources:
-          requests: { memory: 32Mi, cpu: 50m }
-          limits: { memory: 64Mi, cpu: 200m }
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities: { drop: [ALL] }
-        volumeMounts:
-        - { name: spiffe-workload-api, mountPath: /spiffe-workload-api, readOnly: true }
-        - { name: svids, mountPath: /svids }
       # Fetch this node's secret from GCP Vault using its SPIRE SVID (cert auth) over the
       # mesh, and render Alloy's config with it. The AWS analog of Hetzner's
       # fetch-hetzner-secrets.sh: establish trust (fetch GCP's cert over the mesh) ->
       # authenticate (SVID) -> fetch (kv/aws/grafana) -> render.
+      #
+      # The SVID is fetched in this same container, immediately before the login, so every
+      # attempt presents a fresh one. A separate fetch-svid init container would run once
+      # and never again: the kubelet retries only the failing init container, so if Vault
+      # is unreachable for longer than the SVID TTL (~1 h, e.g. both nodes rebooting at the
+      # same time), every retry presents an expired cert and the pod never recovers.
+      # spire-agent comes from its own image mounted as an image volume (the image is
+      # scratch + one static binary, so it cannot copy itself out or loop on its own).
       - name: vault-fetch
         image: ${images.vault}
         env:
@@ -78,6 +75,9 @@ spec:
             exit 1
           fi
           export VAULT_CACERT=/tmp/vault-ca.crt
+          # spire-agent lives on the image volume, not in this image.
+          export PATH="/spire-agent/opt/spire/bin:$PATH"
+          spire-agent api fetch x509 -silent -socketPath /spiffe-workload-api/api.sock -write /svids
           vault login -method=cert -client-cert=/svids/svid.0.pem -client-key=/svids/svid.0.key name=aws-vault-agent >/dev/null
           U=$(vault kv get -field=prometheus_user kv/aws/grafana)
           K=$(vault kv get -field=api_key kv/aws/grafana)
@@ -138,9 +138,9 @@ spec:
           // ── Logs: host journald → Grafana Cloud Loki ──────────────────────
           // The AWS node's journald (mounted read-only) carries the interesting
           // security-relevant records: spire-server, k3s, and SSM/sshd sessions.
-          // The rules below are consumed by loki.source.journal's `relabel_rules` argument, NOT
+          // The rules below are consumed by loki.source.journal's "relabel_rules" argument, NOT
           // forwarded. Journal fields arrive as internal __journal_* labels, and Alloy drops every
-          // __-prefixed label before handing entries to `forward_to` — so a loki.relabel component
+          // __-prefixed label before handing entries to "forward_to" — so a loki.relabel component
           // chained downstream sees none of them and silently produces nothing. That is exactly what
           // happened here: Loki held only {job, node} and every unit/level panel read "No data".
           // forward_to = [] is deliberate and is what the upstream example specifies.
@@ -194,6 +194,8 @@ spec:
           # everything else stays dropped. This init container is short-lived (fetch + render).
           capabilities: { drop: [ALL], add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID] }
         volumeMounts:
+        - { name: spiffe-workload-api, mountPath: /spiffe-workload-api, readOnly: true }
+        - { name: spire-agent-bin, mountPath: /spire-agent, readOnly: true }
         - { name: svids, mountPath: /svids }
         - { name: rendered, mountPath: /rendered }
       containers:
@@ -238,6 +240,13 @@ spec:
         - { name: host-journal, mountPath: /host/journal, readOnly: true }
       volumes:
       - { name: spiffe-workload-api, csi: { driver: csi.spiffe.io, readOnly: true } }
+      # Needs the ImageVolume feature, which the pinned k3s enables (GA) with a containerd
+      # that supports it. Block style, not a flow mapping: the pinned reference renders
+      # with a trailing "# tag" comment.
+      - name: spire-agent-bin
+        image:
+          reference: ${images.spire_agent}
+          pullPolicy: IfNotPresent
       - { name: svids, emptyDir: { medium: Memory } }
       - { name: rendered, emptyDir: { medium: Memory } }
       - { name: alloy-tmp, emptyDir: {} }

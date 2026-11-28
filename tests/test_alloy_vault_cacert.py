@@ -44,8 +44,13 @@ def extract_init_block() -> str:
     return "\n".join(out)
 
 
-def run_block(tmp: str, cert_pem: str) -> subprocess.CompletedProcess:
-    """Execute the init block with openssl/vault/apk stubbed; cert_pem is what s_client yields."""
+def run_block(tmp: str, cert_pem: str, spire_rc: int = 0) -> subprocess.CompletedProcess:
+    """Execute the init block with openssl/vault/apk/spire-agent stubbed.
+
+    cert_pem is what s_client yields; spire_rc is the SVID fetch's exit status. Each stub
+    appends its step to calls.log, so ordering between the SVID fetch and the login is
+    observable.
+    """
     binp = Path(tmp) / "bin"; binp.mkdir()
     certfile = Path(tmp) / "served.pem"; certfile.write_text(cert_pem)
 
@@ -57,10 +62,15 @@ def run_block(tmp: str, cert_pem: str) -> subprocess.CompletedProcess:
         'if [ "$1" = "s_client" ]; then cat "%s"; exit 0; fi\n'
         'exec %s "$@"\n' % (certfile, real))
     marker = Path(tmp) / "vault_called"
+    calls = Path(tmp) / "calls.log"
     (binp / "vault").write_text(
         '#!/usr/bin/env bash\n'
-        'if [ "$1" = "login" ]; then : > "%s"; fi\n'
-        'exit 0\n' % marker)
+        'if [ "$1" = "login" ]; then : > "%s"; echo login >> "%s"; fi\n'
+        'exit 0\n' % (marker, calls))
+    (binp / "spire-agent").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1 $2 $3" = "api fetch x509" ]; then echo fetch >> "%s"; fi\n'
+        'exit %d\n' % (calls, spire_rc))
     (binp / "apk").write_text("#!/usr/bin/env bash\nexit 0\n")
     for f in binp.iterdir():
         f.chmod(0o755)
@@ -69,6 +79,7 @@ def run_block(tmp: str, cert_pem: str) -> subprocess.CompletedProcess:
     proc = subprocess.run(["bash", "-c", extract_init_block()],
                           capture_output=True, text=True, env=env, timeout=60)
     proc.vault_login_reached = (Path(tmp) / "vault_called").exists()
+    proc.calls = calls.read_text().split() if calls.exists() else []
     return proc
 
 
@@ -104,6 +115,34 @@ class AlloyCacertGateTest(unittest.TestCase):
             self.assertTrue(p.vault_login_reached,
                             f"the genuine control-plane cert must still be accepted "
                             f"(rc={p.returncode}, stderr={p.stderr[:200]})")
+
+
+class AlloySvidFreshnessTest(unittest.TestCase):
+    """The SVID must be fetched in the same run as the login, never reused from an earlier one.
+
+    The kubelet retries only a failing init container. If the SVID came from a separate
+    init container that already succeeded, every retry of the login would present the same
+    SVID, and once its ~1 h TTL passed (Vault unreachable that long, e.g. both nodes
+    rebooting together) the pod could never recover.
+    """
+
+    def test_fetches_a_fresh_svid_immediately_before_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = run_block(tmp, make_cert(tmp, MESH_IP))
+            self.assertEqual(p.calls, ["fetch", "login"],
+                             f"expected one SVID fetch then the login (rc={p.returncode}, "
+                             f"stderr={p.stderr[:200]})")
+
+    def test_a_failed_svid_fetch_blocks_the_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = run_block(tmp, make_cert(tmp, MESH_IP), spire_rc=1)
+            self.assertFalse(p.vault_login_reached, "login attempted without a fresh SVID")
+            self.assertNotEqual(p.returncode, 0, "a failed SVID fetch must fail the container")
+
+    def test_no_separate_svid_init_container(self):
+        text = ALLOY.read_text()
+        self.assertNotRegex(text, r"(?m)^\s*- name: fetch-svid\s*$",
+                            "a run-once fetch-svid init container reintroduces the stale-SVID loop")
 
 
 if __name__ == "__main__":

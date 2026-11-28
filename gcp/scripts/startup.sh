@@ -471,7 +471,8 @@ systemctl enable --now vault-snapshot.timer
 # after an AWS rebuild (a fresh datastore mints a new CA, so the pinned CA in the
 # role goes stale and AWS workloads can no longer authenticate). Auths with a
 # scoped AppRole that may only update this one cert path; secret-id placed
-# out-of-band like the others. Also usable on a timer for the 168h rotation case.
+# out-of-band like the others. Also run daily by refresh-aws-certrole.timer (below)
+# for the 168h CA rotation.
 mkdir -p /opt/vault-certrole
 chmod 0700 /opt/vault-certrole
 
@@ -515,6 +516,38 @@ vault write auth/cert/certs/aws-vault-agent \
 echo "OK: aws-vault-agent cert role refreshed with the current ${TD} CA"
 CERTROLE
 chmod 0755 /usr/local/bin/refresh-aws-certrole.sh
+
+# The AWS SPIRE server rotates its CA every 168h (ca_ttl), and the role pins the CA.
+# SPIRE publishes the next CA in the federated bundle days before it starts signing
+# with it, so a daily refresh keeps the role holding both the current and the next CA
+# and AWS workloads never present an SVID from a CA Vault doesn't know. Until AWS has
+# federated, the refresh fails closed (empty bundle) and the timer simply retries.
+cat > /etc/systemd/system/refresh-aws-certrole.service <<'EOF'
+[Unit]
+Description=Refresh Vault's aws-vault-agent cert role with the current viaduct.aws CA
+After=vault.service spire-server.service
+Wants=vault.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/refresh-aws-certrole.sh viaduct.aws
+EOF
+
+cat > /etc/systemd/system/refresh-aws-certrole.timer <<'EOF'
+[Unit]
+Description=Daily refresh of Vault's aws-vault-agent cert role
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now refresh-aws-certrole.timer
 
 # ── 8. WireGuard hub (private mesh overlay) ───────────────────────────────────
 # This node is the mesh hub: it listens on WG_PORT and Hetzner/AWS/the operator
@@ -841,7 +874,12 @@ fi
 ALLOY_VERSION="$(md instance/attributes/alloy-version || true)"
 ALLOY_SHA256="$(md instance/attributes/alloy-sha256 || true)"
 if [ -n "$ALLOY_SHA256" ]; then
-  if ! command -v alloy >/dev/null 2>&1; then
+  # Install when the binary is missing OR is not the pinned version: an install-if-missing
+  # check never applies a pin bump to a box that already has Alloy, even across reboots.
+  # The `|| true` keeps a missing binary or unparseable output from tripping `set -e`.
+  ALLOY_INSTALLED="$(alloy --version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  ALLOY_UPGRADED=""
+  if [ "$ALLOY_INSTALLED" != "$ALLOY_VERSION" ]; then
     # apt-daily.service and unattended-upgrades hold the dpkg lock for a minute or more at
     # a time, and this landed inside exactly that window once (2026-09-04): the install
     # failed, `unzip` stayed absent, and the then-unguarded extraction below returned
@@ -861,8 +899,11 @@ if [ -n "$ALLOY_SHA256" ]; then
       echo "alloy: unzip unavailable (dpkg lock held?); control-plane log shipper not installed" >&2
     elif curl -fsSL -o "$AWORK/$AZIP" "https://github.com/grafana/alloy/releases/download/${ALLOY_VERSION}/${AZIP}" \
        && echo "${ALLOY_SHA256}  $AWORK/$AZIP" | sha256sum -c - >/dev/null; then
-      ( cd "$AWORK" && unzip -oq "$AZIP" && install -m 0755 alloy-linux-amd64 /usr/local/bin/alloy ) \
-        || echo "alloy: extraction failed; control-plane log shipper not installed" >&2
+      if ( cd "$AWORK" && unzip -oq "$AZIP" && install -m 0755 alloy-linux-amd64 /usr/local/bin/alloy ); then
+        ALLOY_UPGRADED=1
+      else
+        echo "alloy: extraction failed; control-plane log shipper not installed" >&2
+      fi
     else
       echo "alloy: download or checksum failed; control-plane log shipper not installed" >&2
     fi
@@ -986,5 +1027,10 @@ EOF
     systemctl daemon-reload
     systemctl enable --now gcp-alloy-fetch.service 2>/dev/null || true
     systemctl enable --now alloy.service 2>/dev/null || true
+    # The unit is enabled, so systemd may already be running the previous binary by the time
+    # this replaces it; `enable --now` does not restart a running service.
+    if [ -n "$ALLOY_UPGRADED" ]; then
+      systemctl try-restart alloy.service 2>/dev/null || true
+    fi
   fi
 fi
