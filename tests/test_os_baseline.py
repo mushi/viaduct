@@ -40,6 +40,7 @@ class Harness(unittest.TestCase):
         etc = tmp / "etc"
         (etc / "apt" / "apt.conf.d").mkdir(parents=True)
         (etc / "apparmor.d").mkdir(parents=True)
+        (etc / "modprobe.d").mkdir(parents=True)
         (etc / "apparmor.d" / "wg").write_text("profile wg {}\n")
         lib = LIB.read_text().replace("/etc/", f"{etc}/")
         script = tmp / "run.sh"
@@ -104,6 +105,32 @@ class UpgradeAndRebootTest(Harness):
         self.assertNotEqual(failed.returncode, 0)
         self.assertFalse(any("--with-new-pkgs" in c for c in failed.calls),
                          "the upgrade ran although GNU coreutils were not active")
+
+
+class UnusedKernelModulesTest(Harness):
+    MODULES = ("mac80211", "cfg80211", "nfsd", "ksmbd", "smc", "f2fs", "btrfs", "libcomposite")
+
+    def test_unused_modules_can_neither_autoload_nor_be_loaded(self):
+        """Their CVEs are recorded as not affected because the modules are not loaded."""
+        p = self.run_lib("osb_kernel_modules")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = (p.etc / "modprobe.d" / "60viaduct-unused-modules.conf").read_text().splitlines()
+        for m in self.MODULES:
+            with self.subTest(module=m):
+                self.assertIn(f"blacklist {m}", lines)
+                self.assertIn(f"install {m} /bin/false", lines)
+
+    def test_modules_the_nodes_need_stay_loadable(self):
+        p = self.run_lib("osb_kernel_modules")
+        body = (p.etc / "modprobe.d" / "60viaduct-unused-modules.conf").read_text()
+        for m in ("overlay", "wireguard", "br_netfilter", "nf_tables", "vxlan", "ext4"):
+            with self.subTest(module=m):
+                self.assertNotRegex(body, rf"(?m)^(blacklist|install) {m}\b")
+
+    def test_the_baseline_applies_it(self):
+        p = self.run_lib("osb_baseline")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue((p.etc / "modprobe.d" / "60viaduct-unused-modules.conf").exists())
 
 
 class WireGuardAppArmorTest(Harness):
