@@ -142,8 +142,11 @@ K3S_INSTALLER="$(umask 077; mktemp /tmp/k3s-install.XXXXXXXX)"
 curl -sfL https://get.k3s.io -o "$K3S_INSTALLER"
 echo "${k3s_installer_sha256}  $K3S_INSTALLER" | sha256sum --check --strict - \
   || { log "FATAL: k3s installer digest mismatch — refusing to execute"; exit 1; }
+# Bundled add-ons nothing here uses stay off: no ingress or LoadBalancer services, and
+# no HPA or `kubectl top`, so metrics-server would only be one more image to patch.
+# CoreDNS (service DNS) and local-path (the conduit-data PVC) are needed.
 INSTALL_K3S_VERSION="$K3S_VERSION" \
-  INSTALL_K3S_EXEC="server --disable traefik --disable servicelb" sh "$K3S_INSTALLER"
+  INSTALL_K3S_EXEC="server --disable traefik --disable servicelb --disable metrics-server" sh "$K3S_INSTALLER"
 rm -f "$K3S_INSTALLER"
 log "waiting for k3s node Ready..."
 for i in $(seq 1 60); do $KUBECTL get nodes 2>/dev/null | grep -q ' Ready ' && break; sleep 5; done
