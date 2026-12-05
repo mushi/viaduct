@@ -36,6 +36,12 @@ variable "location" {
   default     = "nbg1"
 }
 
+variable "hetzner_capacity_check" {
+  description = "Fail the plan when Hetzner reports the server type out of stock in var.location, before a rebuild deletes the old server. Set false only for an apply that keeps the existing server."
+  type        = bool
+  default     = true
+}
+
 # ── Conduit ───────────────────────────────────────────────────────────────────
 
 variable "conduit_bandwidth" {

@@ -21,6 +21,14 @@ waiting). Rebuild explicitly:
 | Hetzner data plane | (repo root) `terraform apply -replace=hcloud_server.conduit`              |
 | AWS node | `cd aws && terraform apply -replace=aws_instance.spire`                   |
 
+A Hetzner `-replace` deletes the old server before it creates the new one, so the plan
+checks Hetzner's stock first: if `var.location` is sold out of the server type, the plan
+fails ("Hetzner has no … capacity") and nothing changes. Wait for stock, or move location
+(Route B below: new IP, new client links) or server type. Hetzner's flag can lag, so a create
+can still fail after a passing plan; the primary IP survives either way, and a plain
+`terraform apply` creates the server once stock returns. To apply a change that keeps the
+running server while the location is sold out, add `-var hetzner_capacity_check=false`.
+
 A spoke rebuild needs nothing up front. `provision.sh` (Hetzner) and `wg-mesh-join.sh`
 (AWS) recognise a genuine rebuild from the cloud instance id and self-heal the two things a
 rebuild changes: they clear the stale SSH host-key pin, and rotate the spoke's WireGuard
