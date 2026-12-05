@@ -41,7 +41,7 @@
     "apt_revision": "1"
   },
   "k3s": {
-    "version": "v1.37.2+k3s1",
+    "version": "v1.37.3+k3s1",
     "installer_sha256": "c2a2643dd7c259121a876d16538844c60928de3d38ae98f22f7b95a7ffcfab9d"
   },
   "awscli": {
