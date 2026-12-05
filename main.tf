@@ -141,9 +141,19 @@ data "cloudinit_config" "conduit" {
 
 # ── Server ────────────────────────────────────────────────────────────────────
 
+locals {
+  hetzner_server_type = "cx23"
+}
+
+# Hetzner's live stock of this server type, per location. Read at plan time, so the
+# precondition below can stop a plan before anything is destroyed.
+data "hcloud_server_type" "conduit" {
+  name = local.hetzner_server_type
+}
+
 resource "hcloud_server" "conduit" {
   name         = "conduit-station"
-  server_type  = "cx23"
+  server_type  = local.hetzner_server_type
   image        = "ubuntu-26.04"
   location     = var.location
   ssh_keys     = [hcloud_ssh_key.conduit.id]
@@ -152,6 +162,21 @@ resource "hcloud_server" "conduit" {
   user_data = data.cloudinit_config.conduit.rendered
 
   labels = { role = "conduit-station" }
+
+  lifecycle {
+    # A rebuild deletes the old server before creating the new one, so if the location
+    # is sold out of this type the node is simply gone until stock returns. Fail the
+    # plan instead, while the old server is still running. Hetzner's flag can lag
+    # reality in both directions: a create can still fail, and a sold-out location can
+    # take an order. Skip with -var hetzner_capacity_check=false for an apply that keeps
+    # the existing server (users, credentials) while the location is sold out.
+    precondition {
+      condition = !var.hetzner_capacity_check || anytrue([
+        for l in data.hcloud_server_type.conduit.locations : l.name == var.location && l.available
+      ])
+      error_message = "Hetzner has no ${local.hetzner_server_type} capacity in ${var.location} right now. Nothing has been changed. Wait for stock, or choose another location or server type. For an apply that does not rebuild the server, add -var hetzner_capacity_check=false."
+    }
+  }
 }
 
 # ── users.txt (local file, uploaded by provisioner) ───────────────────────────

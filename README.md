@@ -162,6 +162,13 @@ cloud-init installs binaries, nginx, certbot, and registers systemd units. Let's
 Server is not rebuilt. Provisioner re-runs due to `users_hash` trigger.
 
 ### Destroy + re-apply (full rebuild)
+A rebuild deletes the old server before it creates the new one, so the plan checks
+Hetzner's stock first: if `location` is sold out of the server type, the plan fails ("Hetzner
+has no … capacity") and nothing changes. Wait for stock, or choose another location or
+server type. Hetzner's flag can lag, so a create can still fail after a passing plan; a plain
+`terraform apply` creates the server once stock returns. To apply a change that keeps the
+running server while the location is sold out, add `-var hetzner_capacity_check=false`.
+
 cloud-init runs fresh. The provisioner uploads:
 - `backups/conduit_key.json` — preserves Conduit broker reputation
 - `backups/keypair.env` — preserves Reality keypair (users keep their client configs)
