@@ -19,9 +19,9 @@
   "xray_exporter": {
     "source": "compassvpn/xray-exporter",
     "tag_prefix": "v",
-    "version": "v0.7.0",
+    "version": "v0.7.1",
     "sha256": {
-      "xray-exporter-linux-amd64": "e1cbff5bb12560f546a6991ea6819273bc16263bc3a6428fa7d1be51192db94e"
+      "xray-exporter-linux-amd64": "3107a3b68b259e670205580bef49329629b2f013f51fb2daf944c0c81c90d79b"
     }
   },
   "alloy": {
@@ -43,9 +43,9 @@
   "geosite": {
     "source": "v2fly/domain-list-community",
     "tag_prefix": "",
-    "version": "20261125093047",
+    "version": "20261203122625",
     "sha256": {
-      "dlc.dat": "2e2fa8de53dcd41adb86e32f4e6732f9337c68e6a5319a7d9e7f2937aac9a881"
+      "dlc.dat": "4c99ad27d1fbcdcd70b7cc820bb66823ee568aea771fae2295d8ffca3be59aa5"
     }
   }
 }
