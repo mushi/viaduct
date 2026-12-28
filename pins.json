@@ -11,41 +11,41 @@
   "xray": {
     "source": "XTLS/Xray-core",
     "tag_prefix": "v",
-    "version": "v26.11.9",
+    "version": "v26.12.22",
     "sha256": {
-      "Xray-linux-64.zip": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+      "Xray-linux-64.zip": "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
     }
   },
   "xray_exporter": {
     "source": "compassvpn/xray-exporter",
     "tag_prefix": "v",
-    "version": "v0.7.0",
+    "version": "v0.7.1",
     "sha256": {
-      "xray-exporter-linux-amd64": "e1cbff5bb12560f546a6991ea6819273bc16263bc3a6428fa7d1be51192db94e"
+      "xray-exporter-linux-amd64": "3107a3b68b259e670205580bef49329629b2f013f51fb2daf944c0c81c90d79b"
     }
   },
   "alloy": {
     "source": "grafana/alloy",
     "tag_prefix": "v",
-    "version": "v1.22.0",
+    "version": "v1.23.0",
     "sha256": {
-      "alloy-linux-amd64.zip": "62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9"
+      "alloy-linux-amd64.zip": "4f29754be839b01d336fc5cc1432a78f8e8c1dc6b827cc92d9f5adfcea5a7863"
     }
   },
   "geoip": {
     "source": "v2fly/geoip",
     "tag_prefix": "",
-    "version": "202611080027",
+    "version": "202612050636",
     "sha256": {
-      "geoip.dat": "eedb24b3b9fcba27e06b92c0428dab90d9496083091ae4cf39e11387fd99d0e2"
+      "geoip.dat": "abfb82e23d03573848fd58c2504813a95ad409abec6e2b234f287a69bae54579"
     }
   },
   "geosite": {
     "source": "v2fly/domain-list-community",
     "tag_prefix": "",
-    "version": "20261125093047",
+    "version": "20261224144619",
     "sha256": {
-      "dlc.dat": "2e2fa8de53dcd41adb86e32f4e6732f9337c68e6a5319a7d9e7f2937aac9a881"
+      "dlc.dat": "9a60e8efd815e15e9a66680877410e1e051658424f2d47992c5e81e3ef409cff"
     }
   }
 }
