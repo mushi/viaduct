@@ -11,6 +11,12 @@
 # workflow does not run on it by itself; the tests run here instead, before the PR.
 # Close and reopen the PR to get the usual Tests check as well.
 #
+# The `lab` job does the same for lab-multicloud-spire: GitHub runs scheduled workflows only
+# from the default branch, so it lives here and checks the lab branch out, using that
+# branch's own scripts and tests. It opens two PRs, because SPIRE and Vault run the live
+# control plane and need a closer read than the rest: automation/pins-lab-routine and
+# automation/pins-lab-control-plane (the "group" of each entry in that pins.json).
+#
 # Needs: Settings → Actions → General → "Allow GitHub Actions to create and approve
 # pull requests".
 
@@ -88,4 +94,83 @@ jobs:
           else
             gh pr create --base main --head "$branch" \
               --title "chore(pins): update pinned releases" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  lab:
+    name: lab ${{ matrix.group }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # push the automation/pins-lab-* branch
+      pull-requests: write   # open or refresh its PR
+    strategy:
+      fail-fast: false       # a problem in one group must not hold up the other
+      matrix:
+        group: [routine, control-plane]
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # GitHub API rate limit
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}       # gh CLI
+      BASE: lab-multicloud-spire
+      GROUP: ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: lab-multicloud-spire
+
+      # --skip-moving: the k3s installer and Docker Hub tags change without a new version,
+      # so a new digest there is not a replaced release and must not fail the job.
+      - name: Verify the committed pins against upstream
+        run: ./scripts/get-checksums.sh --group "$GROUP" --skip-moving
+
+      - name: Move versions past the 4-day cool-off
+        run: SUMMARY_FILE="$RUNNER_TEMP/summary.md" ./scripts/update-pins.sh --group "$GROUP"
+
+      - name: Record digests for the new versions
+        run: ./scripts/get-checksums.sh --group "$GROUP" --skip-moving --write
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+
+      - name: Test
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python3 -m unittest discover -s tests
+
+      - name: Open or refresh the PR
+        run: |
+          if git diff --quiet -- pins.json; then
+            echo "Every $GROUP pin is current."
+            exit 0
+          fi
+          branch="automation/pins-lab-$GROUP"
+          title="chore(pins): update pinned releases (lab, $GROUP)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git add pins.json
+          { echo "$title"; echo ""; cat "$RUNNER_TEMP/summary.md"; } > "$RUNNER_TEMP/commit.txt"
+          git commit -F "$RUNNER_TEMP/commit.txt"
+          git push --force origin "$branch"
+          {
+            echo "Changes that have been public for at least 4 days, with digests recorded by \`scripts/get-checksums.sh --write\`:"
+            echo ""
+            cat "$RUNNER_TEMP/summary.md"
+            echo ""
+            if [ "$GROUP" = control-plane ]; then
+              echo "**SPIRE and Vault run the live control plane.** Read the release notes for changed"
+              echo "defaults and upgrade steps. The boot script installs each only when it is missing,"
+              echo "so a running node keeps its version until you follow \"Upgrading Vault and SPIRE\" in"
+              echo "docs/RUNBOOK.md or rebuild it."
+              echo ""
+            fi
+            echo "The test suite passed in the Pins workflow run that opened this PR. Merging deploys"
+            echo "nothing. New versions are installed when a server is built; the one exception is Alloy"
+            echo "on GCP, which moves at the first boot after an apply."
+          } > "$RUNNER_TEMP/body.md"
+          if [ "$(gh pr view "$branch" --json state -q .state 2>/dev/null || true)" = "OPEN" ]; then
+            gh pr edit "$branch" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base "$BASE" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi

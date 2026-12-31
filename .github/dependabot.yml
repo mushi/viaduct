@@ -38,7 +38,7 @@ updates:
 
   # lab-multicloud-spire. Dependabot reads this file only from the default branch, so
   # the lab branch's updates are declared here with target-branch. Its pins.json is
-  # updated by hand, mirroring the pins PRs merged on main.
+  # updated by the lab job in the weekly pins workflow.
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "lab-multicloud-spire"
