@@ -272,9 +272,19 @@ Gives you Vault, SPIRE, and Hetzner admin over `wg0` instead of public paths.
 **Pins.** Every version and digest the nodes download or boot (the Ubuntu release, release
 binaries, container images, the Vault apt version) lives in one committed file, `pins.json`,
 read by all three Terraform roots and the AWS manifests. A boot fails closed on a digest
-mismatch. To move a version, edit it in `pins.json`, then:
+mismatch.
+
+The weekly **Pins** workflow (it lives on `main`, because GitHub runs scheduled workflows only
+from the default branch) moves each version to the newest release that has been public for 4
+days, records the digests, runs the tests and opens two PRs against this branch: `routine`, and
+`control-plane` for SPIRE and Vault. Merging deploys nothing. Versions are installed when a
+server is built; only Alloy on GCP moves on a running node, at the first boot after an apply. For
+Vault and SPIRE see [Upgrading Vault and SPIRE](#upgrading-vault-and-spire-on-the-running-control-plane).
+
+To do the same by hand, or for a version you edit yourself (skip the first line):
 
 ```sh
+./scripts/update-pins.sh             # moves versions; --group routine or control-plane for one set
 ./scripts/get-checksums.sh --write   # re-derives every digest for the pinned versions and records changes
 git diff pins.json                   # read it before committing
 ```
@@ -283,7 +293,8 @@ Without `--write` the script only verifies, and exits non-zero if any pin differ
 upstream. It reads the GitHub API, which allows 60 unauthenticated requests an hour; export
 `GITHUB_TOKEN` if it reports the limit. The **k3s installer pin moves on upstream's editing
 schedule, not on k3s releases**, so expect it to need refreshing more often than the version;
-read upstream's `install.sh` diff before recording a new one.
+read upstream's `install.sh` diff before recording a new one. `update-pins.sh` records one only
+if it matches a commit of `k3s-io/k3s` that is at least 4 days old, and links the commits to read.
 
 **OS baseline.** What every node's boot does to Ubuntu before anything else (GNU coreutils,
 security and kernel updates, the 03:30 reboot policy, the WireGuard AppArmor rule) is defined
@@ -293,6 +304,148 @@ and, if the release breaks the boot, to that one file.
 
 **Vault audit log.** `/var/log/vault/audit.log` on the control plane, rotated daily/64 MB,
 14 kept. It shares the 30 GB boot disk.
+
+## Upgrading Vault and SPIRE on the running control plane
+
+GCP's boot script installs Vault and SPIRE only when they are missing, so neither an apply nor
+a reboot upgrades them. Vault is also held back from unattended upgrades. Do it by hand, Vault
+first, one at a time, and well away from the 03:30 UTC reboot window.
+
+**Know before you start**
+
+- **Read the release notes.** SPIRE supports moving up one minor version at a time (1.16 to 1.17,
+  not 1.16 to 1.18), server before agents. An agent may be one minor version behind the server
+  and never ahead, so the Hetzner agent must reach 1.17 before the server goes to 1.18.
+- **Keep SPIRE downtime under 30 minutes.** The Hetzner agent's identity lasts an hour and is
+  renewed halfway through. It joined with a one-time token, so if it expires the agent cannot
+  rejoin by itself. To recover, re-run the provisioner, which issues a new token:
+  `terraform apply -replace=terraform_data.provision` in the repo root.
+- **A Vault restart takes seconds** and it unseals itself through KMS. Nodes that are already
+  running keep the secrets they have fetched; one that boots meanwhile retries until Vault is back.
+
+### 1. Publish the new versions to the node
+
+Merge the `control-plane` pins PR, then, in `gcp/`, run `terraform plan`. Expect
+`google_compute_instance.controlplane` to be **updated in place** (metadata only) and
+`terraform_data.controlplane_ready` to be replaced, which happens on every apply. Stop if the
+instance itself would be replaced. Then `terraform apply`.
+
+This changes nothing that is running. The steps below read the versions and the SPIRE checksum
+from that metadata, and a later rebuild installs the same ones.
+
+### 2. Back up and check
+
+```sh
+gcloud compute ssh viaduct-controlplane --zone <zone>  --tunnel-through-iap
+```
+
+On the node, in one shell session for all the steps that follow:
+
+```sh
+md() { curl -sf -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
+vstatus() { sudo env VAULT_ADDR=https://127.0.0.1:8200 VAULT_CACERT=/opt/vault/tls/vault.crt vault status; }
+
+echo "Vault -> $(md vault-version), SPIRE -> $(md spire-version)"   # the versions you expect?
+vstatus                                       # Initialized true, Sealed false
+sudo spire-server healthcheck                 # Server is healthy.
+sudo systemctl start vault-snapshot.service && echo "backup ok"     # Vault and SPIRE, to the bucket
+```
+
+Do not go on without `backup ok`. Do not run the snapshot again until both upgrades are
+verified: a restore picks the newest backup, and that should be the one from before the upgrade.
+
+### 3. Vault
+
+```sh
+V="$(md vault-version)"
+sudo apt-get update
+sudo NEEDRESTART_MODE=l apt-get install -y --allow-change-held-packages \
+  -o Dpkg::Options::=--force-confold "vault=$V"    # confold keeps our vault.hcl
+sudo apt-mark hold vault
+sudo systemctl restart vault
+sleep 10; vstatus                                  # new Version, Sealed false
+sudo systemctl restart gcp-alloy-fetch.service && echo "gcp login ok"
+sudo systemctl restart spire-server; sleep 5
+sudo spire-server healthcheck                      # SPIRE still works against the new Vault
+```
+
+If Vault stays sealed, read `sudo journalctl -u vault -n 50`; the usual cause is KMS access.
+
+### 4. SPIRE server
+
+```sh
+V="$(md spire-version)"; T="spire-$V-linux-amd64-musl.tar.gz"
+D="$(mktemp -d /var/tmp/spire.XXXXXXXX)"           # disk: /tmp is a small tmpfs here
+curl -fsSL -o "$D/$T" "https://github.com/spiffe/spire/releases/download/v$V/$T"
+echo "$(md spire-sha256)  $D/$T" | sha256sum -c - && tar -xzf "$D/$T" -C "$D"
+```
+
+Go on only if that printed `OK`:
+
+```sh
+sudo cp -p /usr/local/bin/spire-server /usr/local/bin/spire-server.prev
+sudo install -m 0755 "$D/spire-$V/bin/spire-server" /usr/local/bin/spire-server
+sudo systemctl restart spire-server; sleep 5
+spire-server --version; sudo spire-server healthcheck
+sudo journalctl -u spire-server -n 30 --no-pager   # no new errors
+rm -rf "$D"
+```
+
+### 5. Verify from Hetzner, then back up again
+
+As `ops` on the Hetzner node, fetch the secrets again. This exercises the whole chain: the
+SPIRE identity, the mesh, and Vault's certificate login. It also restarts Alloy and nginx, so
+clients on port 8443 reconnect.
+
+```sh
+sudo systemctl restart hetzner-secrets.service && echo "secrets ok"
+```
+
+An hour later, on the control plane, check that the agent has renewed: the newest entry's
+expiration time must be in the future. Then take a backup from the new versions.
+
+```sh
+sudo spire-server agent list | tail -8
+sudo systemctl start vault-snapshot.service && echo "backup ok"
+```
+
+### Rolling back
+
+- **SPIRE:** going back one minor version is supported, agents before the server.
+  `sudo install -m 0755 /usr/local/bin/spire-server.prev /usr/local/bin/spire-server`, then
+  restart `spire-server`.
+- **Vault:** in-place downgrades are not supported, because a newer version may have changed the
+  stored data. Rebuild from the backup instead: revert the pins commit, stop Vault
+  (`sudo systemctl stop vault`), then `terraform apply -replace=google_compute_instance.controlplane`
+  in `gcp/`. Stopping Vault makes the automatic pre-replace backup fail with a warning, so the
+  rebuild restores the backup from step 2. SPIRE then no longer recognises the certificate the
+  Hetzner agent has renewed since, so expect to re-run the provisioner there (see the top of
+  this section).
+- **Either way,** revert the pins and apply, or the next rebuild installs the new version again.
+
+### Upgrading the Hetzner agent
+
+Provisioning does not upgrade the agent either. Do this only after the server, as `deploy`,
+with the version and the `linux-amd64-musl` checksum from `spire` in `pins.json`:
+
+```sh
+V=<version>; S=<sha256>; T="spire-$V-linux-amd64-musl.tar.gz"
+D="$(mktemp -d /var/tmp/spire.XXXXXXXX)"
+curl -fsSL -o "$D/$T" "https://github.com/spiffe/spire/releases/download/v$V/$T"
+echo "$S  $D/$T" | sha256sum -c - && tar -xzf "$D/$T" -C "$D"
+```
+
+Go on only if that printed `OK`:
+
+```sh
+sudo cp -p /usr/local/bin/spire-agent /usr/local/bin/spire-agent.prev
+sudo install -m 0755 "$D/spire-$V/bin/spire-agent" /usr/local/bin/spire-agent
+sudo systemctl restart spire-agent; sleep 5
+sudo spire-agent healthcheck -socketPath /run/spire-agent/public/api.sock
+rm -rf "$D"
+```
+
+It keeps its identity across the restart, because its keys are on disk.
 
 ## Rotating the Hetzner public IP
 
@@ -528,6 +681,9 @@ terraform destroy                # Hetzner (repo root)
 cd gcp && terraform destroy      # stops short of the prevent_destroy unseal key + bucket (see note)
 ```
 
+- **AWS only, keeping GCP:** also remove `aws_spire_ip` from `gcp/terraform.tfvars`, apply `gcp/`
+  and reboot the control plane, which drops the federation and stops the daily cert-role refresh.
+  Then delete the leftover trust bundle there: `sudo spire-server bundle delete -id spiffe://viaduct.aws`.
 - **AWS KMS (SPIRE CA):** not Terraform-managed. After `aws destroy`, run
   `aws kms schedule-key-deletion` or it lingers (~$1/mo).
 - **GCP KMS unseal key + snapshot bucket:** `prevent_destroy`, so `terraform destroy` leaves

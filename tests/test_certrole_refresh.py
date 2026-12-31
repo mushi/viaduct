@@ -112,9 +112,17 @@ class CertRoleRotationTimerTest(unittest.TestCase):
         self.assertRegex(timer, r"(?m)^Persistent=true$",
                          "a run missed while the node was down must catch up at boot")
 
-    def test_timer_is_enabled(self):
-        self.assertRegex(STARTUP.read_text(),
-                         r"(?m)^systemctl enable --now refresh-aws-certrole\.timer$")
+    def test_timer_follows_whether_an_aws_node_is_configured(self):
+        m = re.search(r'(?m)^if \[ -n "\$AWS_SPIRE_IP" \]; then\n'
+                      r"  systemctl enable --now refresh-aws-certrole\.timer\n.*?^fi$",
+                      STARTUP.read_text(), re.S)
+        self.assertIsNotNone(m, "the timer is not conditional on AWS_SPIRE_IP")
+        for ip, verb in (("10.99.0.3", "enable"), ("", "disable")):
+            with self.subTest(aws_spire_ip=ip):
+                out = subprocess.run(["bash", "-euc", 'systemctl() { echo "$*"; }\n' + m.group(0)],
+                                     env={**os.environ, "AWS_SPIRE_IP": ip},
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out.strip(), f"{verb} --now refresh-aws-certrole.timer")
 
 
 if __name__ == "__main__":

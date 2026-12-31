@@ -547,7 +547,13 @@ WantedBy=timers.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now refresh-aws-certrole.timer
+# Without an AWS node there is no CA to follow, and a refresh would keep Vault trusting
+# whatever viaduct.aws bundle is left in the SPIRE store.
+if [ -n "$AWS_SPIRE_IP" ]; then
+  systemctl enable --now refresh-aws-certrole.timer
+else
+  systemctl disable --now refresh-aws-certrole.timer
+fi
 
 # ── 8. WireGuard hub (private mesh overlay) ───────────────────────────────────
 # This node is the mesh hub: it listens on WG_PORT and Hetzner/AWS/the operator

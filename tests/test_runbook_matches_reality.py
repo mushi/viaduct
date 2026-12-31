@@ -88,6 +88,29 @@ class RunbookTest(unittest.TestCase):
         self.assertIn(".images | keys[]", script, "get-checksums.sh does not check the image digests")
         self.assertIn("apt.releases.hashicorp.com", script, "get-checksums.sh does not check the Vault apt version")
 
+    def test_the_control_plane_upgrade_matches_the_boot_script(self):
+        """The section exists because the boot script never upgrades these; its commands read
+        instance metadata, paths and units that live in gcp/."""
+        start = self.text.index("## Upgrading Vault and SPIRE on the running control plane")
+        block = self.text[start: self.text.index("\n## ", start + 1)]
+        boot = GCP_STARTUP.read_text()
+        metadata = (REPO_ROOT / "gcp" / "main.tf").read_text()
+        for binary in ("vault", "spire-server"):
+            with self.subTest(binary=binary):
+                self.assertIn(f"if ! command -v {binary} >/dev/null", boot,
+                              f"{binary} is no longer install-if-missing; the manual steps are out of date")
+        for key in set(re.findall(r"\$\(md ([a-z0-9-]+)\)", block)):
+            with self.subTest(metadata=key):
+                self.assertRegex(metadata, rf"(?m)^\s*{key}\s*=", f"the instance has no metadata key {key}")
+        for unit in ("vault-snapshot.service", "gcp-alloy-fetch.service"):
+            with self.subTest(unit=unit):
+                self.assertIn(unit, block)
+                self.assertIn(f"/etc/systemd/system/{unit}", boot)
+        for path in ("/opt/vault/tls/vault.crt", "/usr/local/bin/spire-server"):
+            with self.subTest(path=path):
+                self.assertIn(path, block)
+                self.assertIn(path, boot)
+
     def test_the_ops_unit_allowlist_matches_the_wrapper(self):
         m = re.search(r'ALLOWED="([^"]+)"', TPL.read_text())
         self.assertIsNotNone(m, "the ops-journal allowlist vanished")

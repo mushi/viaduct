@@ -3,7 +3,8 @@
 #
 # Re-derives every digest in pins.json from upstream for the versions pinned there, and
 # reports any that differ. With --write it records the new digests in pins.json, ready to
-# review as a diff. Change a version by editing pins.json, then run this with --write.
+# review as a diff. Change a version with scripts/update-pins.sh or by editing pins.json,
+# then run this with --write.
 #
 # Sources: the GitHub Releases API (assets[].digest) for release binaries; the project's
 # own checksum file where GitHub has no digest (alloy's SHA256SUMS); the registries for
@@ -19,6 +20,10 @@
 # Usage:
 #   ./scripts/get-checksums.sh            # verify; exit 1 if any pin differs or is unreadable
 #   ./scripts/get-checksums.sh --write    # also record the new digests in pins.json
+#   --group NAME    only entries in that pins.json group
+#   --skip-moving   report, but neither fail on nor record, a changed digest of something
+#                   upstream edits in place: the k3s installer (update-pins.sh checks where a
+#                   new one came from) and Docker Hub tags, which are rebuilt under one name
 #
 # Requirements: curl, jq. Optional: GITHUB_TOKEN (raises the API rate limit).
 
@@ -26,8 +31,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PINS="${PINS_FILE:-${SCRIPT_DIR}/../pins.json}"
-WRITE=0
-[ "${1:-}" = "--write" ] && WRITE=1
+WRITE=0; SKIP_MOVING=0; GROUP=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --write) WRITE=1; shift ;;
+    --skip-moving) SKIP_MOVING=1; shift ;;
+    --group) GROUP="${2:?--group needs a name}"; shift 2 ;;
+    *) echo "ERROR: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
 
 command -v jq >/dev/null || { echo "ERROR: jq is required" >&2; exit 1; }
 [ -f "$PINS" ] || { echo "ERROR: $PINS not found" >&2; exit 1; }
@@ -49,10 +61,15 @@ api_digest() {
     | sed 's/^sha256://' || true
 }
 
-# sha256sum on Linux, shasum on macOS — this runs on operator laptops.
+# sha256sum on Linux, shasum on macOS — this runs on operator laptops. Empty when the
+# download fails, never the hash of a partial or empty body.
 hash_url() {
-  if command -v sha256sum >/dev/null; then curl -fsSL "$1" | sha256sum | awk '{print $1}'
-  else curl -fsSL "$1" | shasum -a 256 | awk '{print $1}'; fi
+  local f
+  f=$(mktemp)
+  if curl -fsSL "$1" -o "$f"; then
+    if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi | awk '{print $1}'
+  fi
+  rm -f "$f"
 }
 
 # The multi-arch index digest a registry serves for name:tag ("sha256:<hex>").
@@ -76,11 +93,36 @@ image_digest() {
 # ── Compare each pin with upstream ───────────────────────────────────────────
 UPDATES=()
 MISSING=""
-check() {  # label jq-path upstream-value
-  local label="$1" path="$2" new="$3" old
+# An entry is in the group it names; an image that follows a component is in that one's.
+in_group() {  # jq path of an entry -> exit 0 if --group is unset or names its group
+  [ -z "$GROUP" ] || [ "$(pin ". as \$root | $1 | .group // (if .follows then \$root[.follows].group else null end) // \"routine\"")" = "$GROUP" ]
+}
+
+# Things upstream edits in place, so a changed digest is not a replaced release. One that
+# update-pins.sh has just blanked is a new version and is recorded like any other.
+moves_in_place() {  # jq path, recorded digest
+  [ -n "$2" ] || return 1
+  case "$1" in
+    .k3s.installer_sha256) return 0 ;;
+    .images.*) [ "$(pin "${1%.digest} | has(\"docker_hub\")")" = "true" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+check() {  # label jq-path command... : the command prints the upstream value
+  local label="$1" path="$2" entry new old
+  shift 2
+  case "$path" in
+    .images.*) entry="${path%.digest}" ;;
+    *) entry=".$(printf '%s' "${path#.}" | sed 's/[.[].*//')" ;;
+  esac
+  in_group "$entry" || return 0
+  new=$("$@")
   old=$(pin "$path")
   if [ -z "$new" ]; then MISSING="$MISSING $label"; printf '  %-34s NO UPSTREAM VALUE\n' "$label"; return; fi
   if [ "$old" = "$new" ]; then printf '  %-34s ok\n' "$label"
+  elif [ "$SKIP_MOVING" -eq 1 ] && moves_in_place "$path" "$old"; then
+    printf '  %-34s MOVED    %.19s -> %.19s (not recorded)\n' "$label" "$old" "$new"
   else printf '  %-34s CHANGED  %.19s -> %.19s\n' "$label" "$old" "$new"; UPDATES+=("$path"$'\t'"$new"); fi
 }
 
@@ -89,37 +131,42 @@ ALLOY=$(pin .alloy.version); SPIRE=$(pin .spire.version); K3S=$(pin .k3s.version
 AWSCLI=$(pin .awscli.version); GEOIP=$(pin .geoip.version); GEOSITE=$(pin .geosite.version)
 
 echo "Verifying pins.json against upstream:"
-check "conduit $CONDUIT amd64"        '.conduit.sha256["linux-amd64"]'  "$(api_digest Psiphon-Inc/conduit "$CONDUIT" conduit-linux-amd64)"
-check "conduit $CONDUIT arm64"        '.conduit.sha256["linux-arm64"]'  "$(api_digest Psiphon-Inc/conduit "$CONDUIT" conduit-linux-arm64)"
-check "xray $XRAY"                    '.xray.sha256["Xray-linux-64.zip"]' "$(api_digest XTLS/Xray-core "$XRAY" Xray-linux-64.zip)"
-check "xray-exporter $EXPORTER"       '.xray_exporter.sha256["linux-amd64"]' "$(api_digest compassvpn/xray-exporter "$EXPORTER" xray-exporter-linux-amd64)"
-check "spire $SPIRE amd64"            '.spire.sha256["linux-amd64-musl"]' "$(api_digest spiffe/spire "v$SPIRE" "spire-$SPIRE-linux-amd64-musl.tar.gz")"
-check "spire $SPIRE arm64"            '.spire.sha256["linux-arm64-musl"]' "$(api_digest spiffe/spire "v$SPIRE" "spire-$SPIRE-linux-arm64-musl.tar.gz")"
-check "geoip $GEOIP"                  '.geoip.sha256'   "$(api_digest v2fly/geoip "$GEOIP" geoip.dat)"
-check "geosite $GEOSITE"              '.geosite.sha256' "$(api_digest v2fly/domain-list-community "$GEOSITE" dlc.dat)"
+check "conduit $CONDUIT amd64"        '.conduit.sha256["linux-amd64"]'  api_digest Psiphon-Inc/conduit "$CONDUIT" conduit-linux-amd64
+check "conduit $CONDUIT arm64"        '.conduit.sha256["linux-arm64"]'  api_digest Psiphon-Inc/conduit "$CONDUIT" conduit-linux-arm64
+check "xray $XRAY"                    '.xray.sha256["Xray-linux-64.zip"]' api_digest XTLS/Xray-core "$XRAY" Xray-linux-64.zip
+check "xray-exporter $EXPORTER"       '.xray_exporter.sha256["linux-amd64"]' api_digest compassvpn/xray-exporter "$EXPORTER" xray-exporter-linux-amd64
+check "spire $SPIRE amd64"            '.spire.sha256["linux-amd64-musl"]' api_digest spiffe/spire "v$SPIRE" "spire-$SPIRE-linux-amd64-musl.tar.gz"
+check "spire $SPIRE arm64"            '.spire.sha256["linux-arm64-musl"]' api_digest spiffe/spire "v$SPIRE" "spire-$SPIRE-linux-arm64-musl.tar.gz"
+check "geoip $GEOIP"                  '.geoip.sha256'   api_digest v2fly/geoip "$GEOIP" geoip.dat
+check "geosite $GEOSITE"              '.geosite.sha256' api_digest v2fly/domain-list-community "$GEOSITE" dlc.dat
 
 # Alloy assets frequently have no API digest, so fall back to Grafana's SHA256SUMS.
-ALLOY_ZIP=$(api_digest grafana/alloy "$ALLOY" alloy-linux-amd64.zip)
-[ -n "$ALLOY_ZIP" ] || ALLOY_ZIP=$(curl -fsSL "https://github.com/grafana/alloy/releases/download/$ALLOY/SHA256SUMS" 2>/dev/null \
-  | awk '/ alloy-linux-amd64\.zip$/ {print $1; exit}' || true)
-check "alloy $ALLOY"                  '.alloy.sha256["alloy-linux-amd64.zip"]' "$ALLOY_ZIP"
+alloy_digest() {
+  local d
+  d=$(api_digest grafana/alloy "$ALLOY" alloy-linux-amd64.zip)
+  [ -n "$d" ] || d=$(curl -fsSL "https://github.com/grafana/alloy/releases/download/$ALLOY/SHA256SUMS" 2>/dev/null \
+    | awk '/ alloy-linux-amd64\.zip$/ {print $1; exit}' || true)
+  printf '%s' "$d"
+}
+check "alloy $ALLOY"                  '.alloy.sha256["alloy-linux-amd64.zip"]' alloy_digest
 
 # Served off vendor CDNs with no published digest: hash here. The k3s installer has no
 # version of its own — get.k3s.io is edited in place, so the digest changing IS the only
 # signal; review upstream's install.sh diff before recording a new one.
-check "k3s installer (get.k3s.io)"    '.k3s.installer_sha256' "$(hash_url https://get.k3s.io || true)"
+check "k3s installer (get.k3s.io)"    '.k3s.installer_sha256' hash_url https://get.k3s.io
 check "aws-cli $AWSCLI aarch64"       '.awscli.sha256["linux-aarch64.zip"]' \
-  "$(hash_url "https://awscli.amazonaws.com/awscli-exe-linux-aarch64-$AWSCLI.zip" || true)"
+  hash_url "https://awscli.amazonaws.com/awscli-exe-linux-aarch64-$AWSCLI.zip"
 
 for img in $(pin '.images | keys[]'); do
   name=$(pin ".images.$img.name"); tag=$(pin ".images.$img.tag")
-  check "image $img:$tag"             ".images.$img.digest" "$(image_digest "$name" "$tag")"
+  check "image $img:$tag"             ".images.$img.digest" image_digest "$name" "$tag"
 done
 
 # Vault installs from HashiCorp's apt repository, which has no digest to pin: confirm the
 # pinned package version is published for the pinned Ubuntu release, or the boot fails.
 VAULT_APT="$(pin .vault.version)-$(pin .vault.apt_revision)"; CODENAME=$(pin .ubuntu.codename)
-if curl -fsSL "https://apt.releases.hashicorp.com/dists/$CODENAME/main/binary-amd64/Packages" 2>/dev/null \
+if ! in_group .vault; then :
+elif curl -fsSL "https://apt.releases.hashicorp.com/dists/$CODENAME/main/binary-amd64/Packages" 2>/dev/null \
     | awk '/^Package: vault$/ {p=1} p && /^Version:/ {print $2; p=0}' | grep -qx "$VAULT_APT"; then
   printf '  %-34s ok\n' "vault apt $VAULT_APT ($CODENAME)"
 else
